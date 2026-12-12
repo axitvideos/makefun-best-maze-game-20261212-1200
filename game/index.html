@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lanterndeep — The Sunken Maze</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #071018; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Lanterndeep: carry a lantern through a sunken maze, gather the moon shards, dodge the wisps and escape through the gate before your time runs long"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// Lanterndeep — The Sunken Maze.
+// A complete original maze game: procedurally carved stone mazes in three
+// depths, a lantern keeper who must gather every moon shard to unchain the
+// exit gate, wisps that hunt by the shortest path, a map that fills in as
+// you explore, and a run that is timed, step-counted and scored.
+// Keyboard (WASD / arrows, Shift to sprint) and mouse (click a tile to
+// walk there, click the depth cards to choose). No network, no assets:
+// every pixel and sound is generated here.
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+let seed = (parseInt(params.get('seed') || '7', 10) || 7) >>> 0;
+
+// ---------- deterministic rng ----------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------- depths ----------
+const DEPTHS = [
+  { name: 'Depth I · The Moss Court', cellsX: 17, cellsY: 12, shards: 4, wisps: 2, braid: 0.10,
+    wall: '#2e5d54', wallTop: '#4b8a72', wallEdge: '#17332e', floor: '#12262b', floorAlt: '#16303a',
+    moss: '#7fc46a', glow: 'rgba(255,196,96,', accent: '#ffd98a', water: '#1d4e5e' },
+  { name: 'Depth II · The Ember Vaults', cellsX: 21, cellsY: 14, shards: 5, wisps: 3, braid: 0.08,
+    wall: '#5d3a2e', wallTop: '#96604a', wallEdge: '#331d16', floor: '#2b1a16', floorAlt: '#37221b',
+    moss: '#e08a4c', glow: 'rgba(255,158,80,', accent: '#ffb37a', water: '#5e2d1d' },
+  { name: 'Depth III · The Violet Deep', cellsX: 25, cellsY: 16, shards: 6, wisps: 4, braid: 0.07,
+    wall: '#43315e', wallTop: '#6d539b', wallEdge: '#241839', floor: '#1b1530', floorAlt: '#241c40',
+    moss: '#b48ce8', glow: 'rgba(214,170,255,', accent: '#d9b8ff', water: '#33245e' },
+];
+
+// ---------- state ----------
+let W = 1280, H = 720, DPR = 1;
+let mode = 'title';            // title | play | pause | win
+let depthIdx = 0;
+let maze = null;               // {tw, th, tiles:Uint8Array, start, exit, shards:[], decor:Map}
+let player = { x: 1.5, y: 1.5, vx: 0, vy: 0, face: 1, bob: 0, stamina: 1, hurt: 0 };
+let wisps = [];
+let explored = new Set();
+let keys = new Set();
+let path = [];                 // mouse click-to-walk waypoints (tile centres)
+let runTime = 0, steps = 0, lastTile = '', penalty = 0, catches = 0;
+let cam = { x: 0, y: 0 };
+let message = '', messageT = 0;
+let totalTime = 0, totalSteps = 0, finishedDepths = 0;
+let buttons = [];
+let muted = false, audio = null, padTimer = 0;
+let frame = 0;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- maze generation ----------
+function generateMaze(depth, rng) {
+  const cx = depth.cellsX, cy = depth.cellsY;
+  const tw = cx * 2 + 1, th = cy * 2 + 1;
+  const tiles = new Uint8Array(tw * th).fill(1);
+  const at = (x, y) => y * tw + x;
+  // recursive backtracker over cells
+  const seen = new Uint8Array(cx * cy);
+  const stack = [[0, 0]]; seen[0] = 1; tiles[at(1, 1)] = 0;
+  while (stack.length) {
+    const [x, y] = stack[stack.length - 1];
+    const opts = [];
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < cx && ny < cy && !seen[ny * cx + nx]) opts.push([nx, ny, dx, dy]);
+    }
+    if (!opts.length) { stack.pop(); continue; }
+    const [nx, ny, dx, dy] = opts[(rng() * opts.length) | 0];
+    tiles[at(1 + x * 2 + dx, 1 + y * 2 + dy)] = 0;
+    tiles[at(1 + nx * 2, 1 + ny * 2)] = 0;
+    seen[ny * cx + nx] = 1; stack.push([nx, ny]);
+  }
+  // braid: knock out some walls to make loops worth choosing between
+  for (let y = 1; y < th - 1; y++) for (let x = 1; x < tw - 1; x++) {
+    if (tiles[at(x, y)] !== 1) continue;
+    const horiz = tiles[at(x - 1, y)] === 0 && tiles[at(x + 1, y)] === 0;
+    const vert = tiles[at(x, y - 1)] === 0 && tiles[at(x, y + 1)] === 0;
+    if ((horiz !== vert) && rng() < depth.braid) tiles[at(x, y)] = 0;
+  }
+  const start = { x: 1, y: 1 };
+  const dist = bfs(tiles, tw, th, start.x, start.y);
+  // exit: the farthest reachable tile
+  let exit = start, best = -1;
+  for (let y = 1; y < th - 1; y += 2) for (let x = 1; x < tw - 1; x += 2) {
+    const d = dist[at(x, y)];
+    if (d > best) { best = d; exit = { x, y }; }
+  }
+  // shards: far, spread-out dead ends and corners
+  const cand = [];
+  for (let y = 1; y < th - 1; y += 2) for (let x = 1; x < tw - 1; x += 2) {
+    if ((x === start.x && y === start.y) || (x === exit.x && y === exit.y)) continue;
+    let open = 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (tiles[at(x + dx, y + dy)] === 0) open++;
+    cand.push({ x, y, d: dist[at(x, y)], dead: open === 1 });
+  }
+  cand.sort((a, b) => (b.dead - a.dead) || (b.d - a.d));
+  const shards = [];
+  for (const c of cand) {
+    if (shards.length >= depth.shards) break;
+    if (shards.every(s => Math.abs(s.x - c.x) + Math.abs(s.y - c.y) >= 9)) shards.push({ x: c.x, y: c.y, taken: false, phase: rng() * 6.28 });
+  }
+  while (shards.length < depth.shards && cand.length) {
+    const c = cand[(rng() * cand.length) | 0];
+    if (!shards.some(s => s.x === c.x && s.y === c.y)) shards.push({ x: c.x, y: c.y, taken: false, phase: rng() * 6.28 });
+  }
+  // decor: deterministic per-tile variation (moss, cracks, puddles, runes)
+  const decor = new Map();
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+    const r = rng();
+    if (tiles[at(x, y)] === 1) { if (r < 0.30) decor.set(at(x, y), r < 0.18 ? 'moss' : 'crack'); }
+    else if (r < 0.10) decor.set(at(x, y), r < 0.055 ? 'puddle' : 'rune');
+  }
+  return { tw, th, tiles, start, exit, shards, decor, par: best };
+}
+
+function bfs(tiles, tw, th, sx, sy) {
+  const dist = new Int32Array(tw * th).fill(-1);
+  const q = [sy * tw + sx]; dist[sy * tw + sx] = 0;
+  for (let i = 0; i < q.length; i++) {
+    const cur = q[i], x = cur % tw, y = (cur / tw) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= tw || ny >= th) continue;
+      const n = ny * tw + nx;
+      if (tiles[n] === 0 && dist[n] < 0) { dist[n] = dist[cur] + 1; q.push(n); }
+    }
+  }
+  return dist;
+}
+
+function findPath(sx, sy, tx, ty) {
+  const { tiles, tw, th } = maze;
+  if (tiles[ty * tw + tx] !== 0) return [];
+  const prev = new Int32Array(tw * th).fill(-2);
+  const q = [sy * tw + sx]; prev[sy * tw + sx] = -1;
+  for (let i = 0; i < q.length; i++) {
+    const cur = q[i]; if (cur === ty * tw + tx) break;
+    const x = cur % tw, y = (cur / tw) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= tw || ny >= th) continue;
+      const n = ny * tw + nx;
+      if (tiles[n] === 0 && prev[n] === -2) { prev[n] = cur; q.push(n); }
+    }
+  }
+  if (prev[ty * tw + tx] === -2) return [];
+  const out = [];
+  for (let cur = ty * tw + tx; cur !== -1; cur = prev[cur]) out.push({ x: (cur % tw) + 0.5, y: ((cur / tw) | 0) + 0.5 });
+  return out.reverse().slice(1);
+}
+
+function solidAt(x, y) {
+  if (x < 0 || y < 0 || x >= maze.tw || y >= maze.th) return true;
+  return maze.tiles[(y | 0) * maze.tw + (x | 0)] === 1;
+}
+function collide(px, py, r) {
+  for (let ty = Math.floor(py - r); ty <= Math.floor(py + r); ty++)
+    for (let tx = Math.floor(px - r); tx <= Math.floor(px + r); tx++) {
+      if (!solidAt(tx + 0.5, ty + 0.5)) continue;
+      const nx = Math.max(tx, Math.min(px, tx + 1)), ny = Math.max(ty, Math.min(py, ty + 1));
+      if ((px - nx) ** 2 + (py - ny) ** 2 < r * r) return true;
+    }
+  return false;
+}
+
+// ---------- run setup ----------
+function startDepth(idx, keepTotals) {
+  depthIdx = idx;
+  const rng = mulberry32(seed + idx * 7919);
+  maze = generateMaze(DEPTHS[idx], rng);
+  player = { x: maze.start.x + 0.5, y: maze.start.y + 0.5, vx: 0, vy: 0, face: 1, bob: 0, stamina: 1, hurt: 0 };
+  explored = new Set(); path = []; runTime = 0; steps = 0; penalty = 0; catches = 0; lastTile = '';
+  if (!keepTotals) { totalTime = 0; totalSteps = 0; finishedDepths = 0; }
+  // wisps start far from the entrance, spread out
+  const dist = bfs(maze.tiles, maze.tw, maze.th, maze.start.x, maze.start.y);
+  const far = [];
+  for (let y = 1; y < maze.th - 1; y += 2) for (let x = 1; x < maze.tw - 1; x += 2)
+    if (dist[y * maze.tw + x] > maze.par * 0.45) far.push({ x, y, d: dist[y * maze.tw + x] });
+  far.sort((a, b) => b.d - a.d);
+  wisps = [];
+  for (const f of far) {
+    if (wisps.length >= DEPTHS[idx].wisps) break;
+    if (wisps.every(w => Math.abs(w.x - f.x) + Math.abs(w.y - f.y) >= 10))
+      wisps.push({ x: f.x + 0.5, y: f.y + 0.5, path: [], repath: Math.random() * 0.4, phase: Math.random() * 6.28, target: null });
+  }
+  cam.x = player.x; cam.y = player.y;
+  reveal();
+  say(DEPTHS[idx].name + ' — gather ' + DEPTHS[idx].shards + ' moon shards to unchain the gate.');
+  mode = 'play';
+}
+function reveal() {
+  const px = Math.floor(player.x), py = Math.floor(player.y);
+  for (let y = py - 3; y <= py + 3; y++) for (let x = px - 3; x <= px + 3; x++) {
+    if (x < 0 || y < 0 || x >= maze.tw || y >= maze.th) continue;
+    if ((x - px) ** 2 + (y - py) ** 2 <= 11) explored.add(y * maze.tw + x);
+  }
+}
+function say(t) { message = t; messageT = 4.2; statusEl.textContent = t; }
+function shardsGot() { return maze.shards.filter(s => s.taken).length; }
+function gateOpen() { return shardsGot() >= maze.shards.length; }
+function fmtTime(s) {
+  const m = Math.floor(s / 60), sec = Math.floor(s % 60), cs = Math.floor((s * 100) % 100);
+  return m + ':' + String(sec).padStart(2, '0') + '.' + String(cs).padStart(2, '0');
+}
+
+// ---------- sound (all synthesized) ----------
+function ensureAudio() {
+  if (audio || muted) return;
+  try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
+}
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (!audio || muted) return;
+  const t0 = audio.currentTime + (delay || 0);
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol || 0.08, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  step() { tone(140 + Math.random() * 40, 0.06, 'triangle', 0.015); },
+  shard(n) { tone(660 * Math.pow(1.122, n), 0.35, 'sine', 0.09); tone(1320 * Math.pow(1.122, n), 0.3, 'sine', 0.04, null, 0.05); },
+  gate() { [392, 523, 659, 784].forEach((f, i) => tone(f, 0.5, 'triangle', 0.08, null, i * 0.11)); },
+  caught() { tone(320, 0.5, 'sawtooth', 0.06, 90); },
+  win() { [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, 0.6, 'triangle', 0.09, null, i * 0.13)); },
+  click() { tone(520, 0.07, 'triangle', 0.05); },
+  pad() { const base = [196, 220, 175, 147][(frame / 240 | 0) % 4]; tone(base, 3.6, 'sine', 0.022); tone(base * 1.5, 3.6, 'sine', 0.014); },
+};
+
+// ---------- update ----------
+function update(dt) {
+  frame++;
+  if (messageT > 0) messageT -= dt;
+  if (mode !== 'play') return;
+  runTime += dt;
+  padTimer -= dt; if (padTimer <= 0) { padTimer = 3.8; sfx.pad(); }
+
+  let ax = 0, ay = 0;
+  if (keys.has('left')) ax -= 1;
+  if (keys.has('right')) ax += 1;
+  if (keys.has('up')) ay -= 1;
+  if (keys.has('down')) ay += 1;
+  if (ax || ay) path = [];
+  else if (path.length) {
+    const t = path[0], dx = t.x - player.x, dy = t.y - player.y, d = Math.hypot(dx, dy);
+    if (d < 0.09) path.shift(); else { ax = dx / d; ay = dy / d; }
+  }
+  const sprint = (keys.has('sprint') && player.stamina > 0.02 && (ax || ay));
+  player.stamina = Math.max(0, Math.min(1, player.stamina + (sprint ? -dt * 0.42 : dt * 0.30)));
+  const speed = sprint ? 6.6 : 4.7;
+  const len = Math.hypot(ax, ay) || 1;
+  const vx = (ax / len) * speed, vy = (ay / len) * speed;
+  const r = 0.30;
+  if (!collide(player.x + vx * dt, player.y, r)) player.x += vx * dt;
+  if (!collide(player.x, player.y + vy * dt, r)) player.y += vy * dt;
+  if (ax) player.face = ax > 0 ? 1 : -1;
+  if (ax || ay) { player.bob += dt * (sprint ? 13 : 10); if ((player.bob | 0) !== ((player.bob - dt * 10) | 0)) sfx.step(); }
+  if (player.hurt > 0) player.hurt -= dt;
+
+  const tileKey = Math.floor(player.x) + ',' + Math.floor(player.y);
+  if (tileKey !== lastTile) { if (lastTile) steps++; lastTile = tileKey; reveal(); }
+
+  // shards
+  for (const s of maze.shards) {
+    if (!s.taken && Math.hypot(player.x - (s.x + 0.5), player.y - (s.y + 0.5)) < 0.55) {
+      s.taken = true; const n = shardsGot(); sfx.shard(n);
+      if (gateOpen()) { sfx.gate(); say('The gate chains fall. The way out glows on your map — run for it!'); }
+      else say('Moon shard ' + n + ' of ' + maze.shards.length + ' gathered.');
+    }
+  }
+  // exit
+  if (Math.floor(player.x) === maze.exit.x && Math.floor(player.y) === maze.exit.y) {
+    if (gateOpen()) { finishDepth(); return; }
+    if (messageT <= 0) say('Chained shut. ' + (maze.shards.length - shardsGot()) + ' moon shard(s) still missing.');
+  }
+  // wisps hunt by shortest path when they can sense the lantern
+  for (const w of wisps) {
+    w.repath -= dt;
+    const pd = Math.hypot(player.x - w.x, player.y - w.y);
+    if (w.repath <= 0) {
+      w.repath = 0.45;
+      let tx, ty;
+      if (pd < 9.5) { tx = Math.floor(player.x); ty = Math.floor(player.y); }
+      else {
+        if (!w.target || (Math.floor(w.x) === w.target.x && Math.floor(w.y) === w.target.y)) {
+          const open = [];
+          for (let y = 1; y < maze.th - 1; y += 2) for (let x = 1; x < maze.tw - 1; x += 2) open.push({ x, y });
+          w.target = open[(Math.random() * open.length) | 0];
+        }
+        tx = w.target.x; ty = w.target.y;
+      }
+      w.path = findPath(Math.floor(w.x), Math.floor(w.y), tx, ty);
+    }
+    if (w.path.length) {
+      const t = w.path[0], dx = t.x - w.x, dy = t.y - w.y, d = Math.hypot(dx, dy);
+      const ws = pd < 9.5 ? 2.85 : 1.9;
+      if (d < 0.08) w.path.shift(); else { w.x += (dx / d) * ws * dt; w.y += (dy / d) * ws * dt; }
+    }
+    if (pd < 0.52 && player.hurt <= 0) {
+      catches++; penalty += 15; player.hurt = 1.6; sfx.caught();
+      player.x = maze.start.x + 0.5; player.y = maze.start.y + 0.5; path = []; lastTile = '';
+      reveal();
+      say('A wisp snuffs your lantern! Back at the entrance, +15s on the clock.');
+    }
+  }
+  // camera follows, clamped so the maze fills the view
+  cam.x += (player.x - cam.x) * Math.min(1, dt * 6);
+  cam.y += (player.y - cam.y) * Math.min(1, dt * 6);
+}
+
+function finishDepth() {
+  totalTime += runTime + penalty; totalSteps += steps; finishedDepths++;
+  sfx.win(); mode = 'win';
+  statusEl.textContent = 'Escaped ' + DEPTHS[depthIdx].name + ' in ' + fmtTime(runTime + penalty) + '.';
+}
+
+// ---------- drawing ----------
+const PANEL = 348;
+function viewGeom() {
+  const vw = W - PANEL, vh = H;
+  const tile = Math.max(30, Math.min(52, Math.floor(Math.min(vw / 17, vh / 13.5))));
+  return { vw, vh, tile, tilesX: vw / tile, tilesY: vh / tile };
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.fillStyle = color; ctx.font = (weight || 600) + ' ' + size + 'px Georgia, "Times New Roman", serif';
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle'; ctx.fillText(str, x, y);
+}
+
+function drawMaze() {
+  const d = DEPTHS[depthIdx], g = viewGeom(), t = g.tile;
+  const cx = Math.max(g.tilesX / 2 - 0.5, Math.min(maze.tw - g.tilesX / 2 + 0.5, cam.x));
+  const cy = Math.max(g.tilesY / 2 - 0.5, Math.min(maze.th - g.tilesY / 2 + 0.5, cam.y));
+  const ox = g.vw / 2 - cx * t, oy = g.vh / 2 - cy * t;
+  const x0 = Math.max(0, Math.floor(cx - g.tilesX / 2 - 1)), x1 = Math.min(maze.tw - 1, Math.ceil(cx + g.tilesX / 2 + 1));
+  const y0 = Math.max(0, Math.floor(cy - g.tilesY / 2 - 1)), y1 = Math.min(maze.th - 1, Math.ceil(cy + g.tilesY / 2 + 1));
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, g.vw, g.vh); ctx.clip();
+  ctx.fillStyle = '#05090d'; ctx.fillRect(0, 0, g.vw, g.vh);
+
+  // floor
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if (maze.tiles[y * maze.tw + x] !== 0) continue;
+    const px = ox + x * t, py = oy + y * t;
+    ctx.fillStyle = (x + y) % 2 ? d.floor : d.floorAlt;
+    ctx.fillRect(px, py, t + 1, t + 1);
+    const dec = maze.decor.get(y * maze.tw + x);
+    if (dec === 'puddle') {
+      ctx.fillStyle = d.water; ctx.beginPath();
+      ctx.ellipse(px + t * 0.5, py + t * 0.58, t * 0.34, t * 0.17, 0, 0, 6.29); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.20)'; ctx.beginPath();
+      ctx.ellipse(px + t * 0.42, py + t * 0.53, t * 0.13, t * 0.05, -0.4, 0, 6.29); ctx.fill();
+    } else if (dec === 'rune') {
+      ctx.strokeStyle = d.accent + '55'; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(px + t / 2, py + t / 2, t * 0.20, 0, 6.29); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(px + t / 2, py + t * 0.32); ctx.lineTo(px + t * 0.64, py + t * 0.62);
+      ctx.lineTo(px + t * 0.36, py + t * 0.62); ctx.closePath(); ctx.stroke();
+    }
+  }
+  // entrance + exit gate
+  drawGate(ox + maze.exit.x * t, oy + maze.exit.y * t, t, d);
+  ctx.fillStyle = 'rgba(255,255,255,0.13)';
+  ctx.beginPath(); ctx.arc(ox + (maze.start.x + 0.5) * t, oy + (maze.start.y + 0.5) * t, t * 0.30, 0, 6.29); ctx.fill();
+  text('IN', ox + (maze.start.x + 0.5) * t, oy + (maze.start.y + 0.5) * t, t * 0.30, '#cfe8dd', 'center', 700);
+
+  // shards
+  for (const s of maze.shards) {
+    if (s.taken) continue;
+    const px = ox + (s.x + 0.5) * t, py = oy + (s.y + 0.5) * t + Math.sin(frame / 22 + s.phase) * t * 0.06;
+    const grad = ctx.createRadialGradient(px, py, 2, px, py, t * 0.85);
+    grad.addColorStop(0, 'rgba(190,225,255,0.55)'); grad.addColorStop(1, 'rgba(190,225,255,0)');
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(px, py, t * 0.85, 0, 6.29); ctx.fill();
+    ctx.save(); ctx.translate(px, py); ctx.rotate(Math.sin(frame / 30 + s.phase) * 0.35);
+    ctx.fillStyle = '#dff2ff'; ctx.beginPath();
+    ctx.moveTo(0, -t * 0.30); ctx.lineTo(t * 0.17, 0); ctx.lineTo(0, t * 0.30); ctx.lineTo(-t * 0.17, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#8fc7ef'; ctx.beginPath();
+    ctx.moveTo(0, -t * 0.30); ctx.lineTo(t * 0.17, 0); ctx.lineTo(0, 0); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  // walls (drawn after floor so their lit tops overlap the paths)
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if (maze.tiles[y * maze.tw + x] !== 1) continue;
+    const px = ox + x * t, py = oy + y * t;
+    const belowOpen = y + 1 < maze.th && maze.tiles[(y + 1) * maze.tw + x] === 0;
+    ctx.fillStyle = d.wallEdge; ctx.fillRect(px, py, t + 1, t + 1);
+    ctx.fillStyle = d.wall; ctx.fillRect(px + 1, py + 1, t - 1, t - (belowOpen ? t * 0.30 : 1));
+    ctx.fillStyle = d.wallTop; ctx.fillRect(px + 1, py + 1, t - 1, Math.max(3, t * 0.14));
+    if (belowOpen) { ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(px + 1, py + t * 0.72, t - 1, t * 0.28); }
+    const dec = maze.decor.get(y * maze.tw + x);
+    if (dec === 'moss') {
+      ctx.fillStyle = d.moss + 'cc';
+      for (let i = 0; i < 4; i++) {
+        const mx = px + ((x * 37 + i * 13) % 80) / 100 * t, my = py + ((y * 53 + i * 29) % 60) / 100 * t;
+        ctx.beginPath(); ctx.arc(mx, my, t * 0.07, 0, 6.29); ctx.fill();
+      }
+    } else if (dec === 'crack') {
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 1.4; ctx.beginPath();
+      ctx.moveTo(px + t * 0.25, py + t * 0.15); ctx.lineTo(px + t * 0.45, py + t * 0.45);
+      ctx.lineTo(px + t * 0.35, py + t * 0.75); ctx.stroke();
+    }
+  }
+  // click-to-walk path dots
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  for (const p of path) { ctx.beginPath(); ctx.arc(ox + p.x * t, oy + p.y * t, 3, 0, 6.29); ctx.fill(); }
+
+  for (const w of wisps) drawWisp(ox + w.x * t, oy + w.y * t, t, w);
+  drawKeeper(ox + player.x * t, oy + player.y * t, t);
+
+  // lantern light + vignette darkness
+  const lx = ox + player.x * t, ly = oy + player.y * t;
+  const flick = 1 + Math.sin(frame / 7) * 0.02 + Math.sin(frame / 3.1) * 0.015;
+  const R = t * 6.4 * flick;
+  const dark = ctx.createRadialGradient(lx, ly, R * 0.25, lx, ly, R);
+  dark.addColorStop(0, 'rgba(2,6,10,0)');
+  dark.addColorStop(0.55, 'rgba(2,6,10,0.18)');
+  dark.addColorStop(1, 'rgba(2,6,10,0.78)');
+  ctx.fillStyle = dark; ctx.fillRect(0, 0, g.vw, g.vh);
+  const warm = ctx.createRadialGradient(lx, ly, 4, lx, ly, t * 3.4);
+  warm.addColorStop(0, d.glow + '0.30)'); warm.addColorStop(1, d.glow + '0)');
+  ctx.fillStyle = warm; ctx.beginPath(); ctx.arc(lx, ly, t * 3.4, 0, 6.29); ctx.fill();
+  // drifting motes in the light
+  ctx.fillStyle = 'rgba(255,230,180,0.5)';
+  for (let i = 0; i < 26; i++) {
+    const mx = lx + Math.sin(frame / 90 + i * 2.4) * t * (1 + (i % 5) * 0.8);
+    const my = ly + Math.cos(frame / 70 + i * 1.7) * t * (0.8 + (i % 4) * 0.7);
+    ctx.fillRect(mx, my, 2, 2);
+  }
+  if (player.hurt > 0) { ctx.fillStyle = 'rgba(120,180,255,' + (player.hurt * 0.16) + ')'; ctx.fillRect(0, 0, g.vw, g.vh); }
+  ctx.restore();
+  return { ox, oy, t, vw: g.vw };
+}
+
+function drawGate(px, py, t, d) {
+  const open = gateOpen();
+  const pulse = 0.5 + Math.sin(frame / 16) * 0.5;
+  if (open) {
+    const grad = ctx.createRadialGradient(px + t / 2, py + t / 2, 2, px + t / 2, py + t / 2, t * 1.5);
+    grad.addColorStop(0, 'rgba(255,240,190,' + (0.55 + pulse * 0.3) + ')'); grad.addColorStop(1, 'rgba(255,240,190,0)');
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(px + t / 2, py + t / 2, t * 1.5, 0, 6.29); ctx.fill();
+  }
+  ctx.fillStyle = open ? '#ffe9a8' : '#3a4a52';
+  ctx.beginPath();
+  ctx.moveTo(px + t * 0.14, py + t * 0.96); ctx.lineTo(px + t * 0.14, py + t * 0.42);
+  ctx.quadraticCurveTo(px + t * 0.5, py - t * 0.10, px + t * 0.86, py + t * 0.42);
+  ctx.lineTo(px + t * 0.86, py + t * 0.96); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = open ? '#fff7d6' : '#18242b';
+  ctx.beginPath();
+  ctx.moveTo(px + t * 0.26, py + t * 0.96); ctx.lineTo(px + t * 0.26, py + t * 0.46);
+  ctx.quadraticCurveTo(px + t * 0.5, py + t * 0.06, px + t * 0.74, py + t * 0.46);
+  ctx.lineTo(px + t * 0.74, py + t * 0.96); ctx.closePath(); ctx.fill();
+  if (!open) {
+    ctx.strokeStyle = '#9fb4bd'; ctx.lineWidth = Math.max(2, t * 0.06);
+    ctx.beginPath(); ctx.moveTo(px + t * 0.18, py + t * 0.34); ctx.lineTo(px + t * 0.82, py + t * 0.80); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px + t * 0.82, py + t * 0.34); ctx.lineTo(px + t * 0.18, py + t * 0.80); ctx.stroke();
+    ctx.fillStyle = '#c8d6dc'; ctx.beginPath(); ctx.arc(px + t / 2, py + t * 0.57, t * 0.11, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#22303a'; ctx.beginPath(); ctx.arc(px + t / 2, py + t * 0.57, t * 0.045, 0, 6.29); ctx.fill();
+  }
+  text('EXIT', px + t / 2, py - t * 0.16, Math.max(11, t * 0.30), open ? '#ffe9a8' : '#8fa8b2', 'center', 700);
+}
+
+function drawKeeper(px, py, t) {
+  const bobY = Math.sin(player.bob) * t * 0.045;
+  const s = t / 44;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.beginPath(); ctx.ellipse(px, py + 15 * s, 13 * s, 5 * s, 0, 0, 6.29); ctx.fill();
+  // cloak
+  ctx.fillStyle = '#b8533f';
+  ctx.beginPath();
+  ctx.moveTo(px, py - 16 * s + bobY);
+  ctx.quadraticCurveTo(px + 13 * s, py - 4 * s + bobY, px + 11 * s, py + 15 * s);
+  ctx.quadraticCurveTo(px, py + 19 * s, px - 11 * s, py + 15 * s);
+  ctx.quadraticCurveTo(px - 13 * s, py - 4 * s + bobY, px, py - 16 * s + bobY);
+  ctx.fill();
+  ctx.fillStyle = '#8f3d2c';
+  ctx.beginPath(); ctx.moveTo(px, py - 16 * s + bobY);
+  ctx.quadraticCurveTo(px + 13 * s, py - 4 * s + bobY, px + 11 * s, py + 15 * s);
+  ctx.quadraticCurveTo(px + 3 * s, py + 16 * s, px, py + 4 * s + bobY); ctx.closePath(); ctx.fill();
+  // hood + face
+  ctx.fillStyle = '#d96a4e'; ctx.beginPath(); ctx.arc(px, py - 13 * s + bobY, 9.5 * s, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#f2c99b'; ctx.beginPath(); ctx.arc(px + player.face * 1.5 * s, py - 11.5 * s + bobY, 6.4 * s, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#33231c';
+  ctx.beginPath(); ctx.arc(px + player.face * 3.6 * s, py - 12 * s + bobY, 1.15 * s, 0, 6.29); ctx.fill();
+  // scarf
+  ctx.fillStyle = '#ffd98a'; ctx.fillRect(px - 6 * s, py - 6.5 * s + bobY, 12 * s, 3.4 * s);
+  // lantern arm
+  const lx = px + player.face * 15 * s, ly = py + 2 * s + Math.sin(player.bob * 0.5) * 2 * s;
+  ctx.strokeStyle = '#8f3d2c'; ctx.lineWidth = 4.4 * s; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(px + player.face * 6 * s, py - 2 * s + bobY); ctx.lineTo(lx, ly - 5 * s); ctx.stroke();
+  const grad = ctx.createRadialGradient(lx, ly, 1, lx, ly, 20 * s);
+  grad.addColorStop(0, 'rgba(255,214,130,0.95)'); grad.addColorStop(1, 'rgba(255,180,80,0)');
+  ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(lx, ly, 20 * s, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#3a2c1c'; ctx.fillRect(lx - 4.6 * s, ly - 7 * s, 9.2 * s, 13 * s);
+  ctx.fillStyle = '#ffe3a1'; ctx.fillRect(lx - 3.2 * s, ly - 4.6 * s, 6.4 * s, 8.4 * s);
+  ctx.fillStyle = '#fff6da'; ctx.beginPath(); ctx.arc(lx, ly, 2.2 * s, 0, 6.29); ctx.fill();
+}
+
+function drawWisp(px, py, t, w) {
+  const s = t / 44, hover = Math.sin(frame / 18 + w.phase) * 3.4 * s;
+  const grad = ctx.createRadialGradient(px, py + hover, 1, px, py + hover, 22 * s);
+  grad.addColorStop(0, 'rgba(150,220,255,0.85)'); grad.addColorStop(0.5, 'rgba(90,160,255,0.35)');
+  grad.addColorStop(1, 'rgba(90,160,255,0)');
+  ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(px, py + hover, 22 * s, 0, 6.29); ctx.fill();
+  ctx.fillStyle = 'rgba(215,242,255,0.95)';
+  ctx.beginPath();
+  ctx.moveTo(px, py - 13 * s + hover);
+  ctx.quadraticCurveTo(px + 10 * s, py - 6 * s + hover, px + 8 * s, py + 6 * s + hover);
+  ctx.lineTo(px + 4 * s, py + 1 * s + hover); ctx.lineTo(px, py + 9 * s + hover);
+  ctx.lineTo(px - 4 * s, py + 1 * s + hover); ctx.lineTo(px - 8 * s, py + 6 * s + hover);
+  ctx.quadraticCurveTo(px - 10 * s, py - 6 * s + hover, px, py - 13 * s + hover);
+  ctx.fill();
+  ctx.fillStyle = '#123a5e';
+  ctx.beginPath(); ctx.arc(px - 3.4 * s, py - 4 * s + hover, 1.7 * s, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(px + 3.4 * s, py - 4 * s + hover, 1.7 * s, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(px, py + 1.5 * s + hover, 1.8 * s, 2.6 * s, 0, 0, 6.29); ctx.fill();
+}
+
+function drawPanel() {
+  const d = DEPTHS[depthIdx], x = W - PANEL;
+  const grad = ctx.createLinearGradient(x, 0, W, H);
+  grad.addColorStop(0, '#0d1d24'); grad.addColorStop(1, '#08141c');
+  ctx.fillStyle = grad; ctx.fillRect(x, 0, PANEL, H);
+  ctx.fillStyle = d.accent; ctx.fillRect(x, 0, 3, H);
+  const px = x + 26, pw = PANEL - 52;
+  text('LANTERNDEEP', px, 42, 27, '#f4e7c8', 'left', 700);
+  text('the sunken maze', px + 2, 68, 15, '#9db8ad', 'left', 400);
+  text(d.name.toUpperCase(), px, 104, 15, d.accent, 'left', 700);
+
+  // HUD cards: time / steps / shards
+  const cards = [
+    ['TIME', fmtTime(runTime + penalty) + (penalty ? '  (+' + penalty + 's)' : '')],
+    ['STEPS', String(steps)],
+    ['SHARDS', shardsGot() + ' / ' + maze.shards.length + (gateOpen() ? '  · gate open' : '')],
+  ];
+  cards.forEach((c, i) => {
+    const cy = 128 + i * 56;
+    ctx.fillStyle = 'rgba(255,255,255,0.055)'; roundRect(px, cy, pw, 46, 9); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1; roundRect(px, cy, pw, 46, 9); ctx.stroke();
+    text(c[0], px + 14, cy + 23, 12, '#8fae9f', 'left', 700);
+    text(c[1], px + pw - 14, cy + 23, 19, '#fdf3d8', 'right', 700);
+  });
+  // stamina
+  text('SPRINT', px, 312, 11, '#8fae9f', 'left', 700);
+  ctx.fillStyle = 'rgba(255,255,255,0.10)'; roundRect(px + 62, 306, pw - 62, 10, 5); ctx.fill();
+  ctx.fillStyle = player.stamina > 0.25 ? d.accent : '#e06a4e';
+  if (player.stamina > 0.01) { roundRect(px + 62, 306, (pw - 62) * player.stamina, 10, 5); ctx.fill(); }
+
+  // minimap — fills in as you explore
+  const mapY = 336, mapH = 218;
+  text('MAP · ' + Math.round(explored.size / (maze.tw * maze.th) * 100) + '% EXPLORED', px, mapY - 8, 12, '#8fae9f', 'left', 700);
+  ctx.fillStyle = 'rgba(0,0,0,0.42)'; roundRect(px, mapY, pw, mapH, 10); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)'; roundRect(px, mapY, pw, mapH, 10); ctx.stroke();
+  const ms = Math.min(pw / maze.tw, mapH / maze.th);
+  const mox = px + (pw - maze.tw * ms) / 2, moy = mapY + (mapH - maze.th * ms) / 2;
+  for (const idx of explored) {
+    const tx = idx % maze.tw, ty = (idx / maze.tw) | 0;
+    ctx.fillStyle = maze.tiles[idx] === 1 ? d.wallTop : '#28444c';
+    ctx.fillRect(mox + tx * ms, moy + ty * ms, Math.ceil(ms), Math.ceil(ms));
+  }
+  // known landmarks once seen (exit always once gate opens)
+  const mark = (tx, ty, color, r) => {
+    ctx.fillStyle = color; ctx.beginPath();
+    ctx.arc(mox + (tx + 0.5) * ms, moy + (ty + 0.5) * ms, r, 0, 6.29); ctx.fill();
+  };
+  for (const s of maze.shards) if (!s.taken && explored.has(s.y * maze.tw + s.x)) mark(s.x, s.y, '#bfe4ff', 3.2);
+  if (explored.has(maze.exit.y * maze.tw + maze.exit.x) || gateOpen()) {
+    mark(maze.exit.x, maze.exit.y, gateOpen() ? '#ffe9a8' : '#7d97a3', 4);
+    if (gateOpen() && (frame / 20 | 0) % 2 === 0) {
+      ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 1.6; ctx.beginPath();
+      ctx.arc(mox + (maze.exit.x + 0.5) * ms, moy + (maze.exit.y + 0.5) * ms, 7.5, 0, 6.29); ctx.stroke();
+    }
+  }
+  mark(Math.floor(player.x), Math.floor(player.y), '#ff8a5c', 3.6);
+  ctx.strokeStyle = '#fff2d8'; ctx.lineWidth = 1.4; ctx.beginPath();
+  ctx.arc(mox + player.x * ms, moy + player.y * ms, 5.6, 0, 6.29); ctx.stroke();
+
+  // legend + controls
+  const ly = mapY + mapH + 26;
+  const legend = [['#ff8a5c', 'you'], ['#bfe4ff', 'moon shard'], ['#ffe9a8', 'exit gate'], ['#7ec3ff', 'wisp — avoid!']];
+  legend.forEach((l, i) => {
+    const lx = px + (i % 2) * (pw / 2), yy = ly + Math.floor(i / 2) * 24;
+    ctx.fillStyle = l[0]; ctx.beginPath(); ctx.arc(lx + 6, yy, 5, 0, 6.29); ctx.fill();
+    text(l[1], lx + 18, yy, 13.5, '#c4d8cc', 'left', 400);
+  });
+  text('WASD / arrows move · Shift sprint', px, H - 66, 13.5, '#7e9a8d', 'left', 400);
+  text('Click a tile to walk · P pause · R restart · M mute', px, H - 42, 13.5, '#7e9a8d', 'left', 400);
+  text('Par route ' + maze.par + ' tiles · seed ' + seed, px, H - 18, 12, '#5d7a6e', 'left', 400);
+}
+
+function drawBanner() {
+  if (messageT <= 0 || !message) return;
+  const vw = W - PANEL;
+  ctx.font = '600 17px Georgia, serif';
+  const w = Math.min(vw - 40, ctx.measureText(message).width + 44);
+  ctx.fillStyle = 'rgba(6,16,20,0.82)'; roundRect((vw - w) / 2, 18, w, 42, 21); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,0.5)'; ctx.lineWidth = 1.2; roundRect((vw - w) / 2, 18, w, 42, 21); ctx.stroke();
+  text(message, vw / 2, 40, 17, '#fdf3d8', 'center', 600);
+}
+
+function drawButton(x, y, w, h, label, sub, accent, action) {
+  ctx.fillStyle = 'rgba(8,22,28,0.88)'; roundRect(x, y, w, h, 12); ctx.fill();
+  ctx.strokeStyle = accent; ctx.lineWidth = 1.6; roundRect(x, y, w, h, 12); ctx.stroke();
+  text(label, x + w / 2, y + h / 2 - (sub ? 11 : 0), 18, '#fdf3d8', 'center', 700);
+  if (sub) text(sub, x + w / 2, y + h / 2 + 15, 13, '#a9c4b4', 'center', 400);
+  buttons.push({ x, y, w, h, action });
+}
+
+function drawTitle() {
+  drawMaze(); drawPanel();
+  const vw = W - PANEL;
+  ctx.fillStyle = 'rgba(4,10,14,0.62)'; ctx.fillRect(0, 0, vw, H);
+  text('LANTERNDEEP', vw / 2, H * 0.20, 64, '#f7ead0', 'center', 700);
+  text('— the sunken maze —', vw / 2, H * 0.20 + 48, 21, '#ffd98a', 'center', 400);
+  const lines = [
+    'Three drowned mazes. One lantern. Gather every moon shard',
+    'to unchain the exit gate — and do not let the wisps touch you:',
+    'each catch snuffs your light, sends you back to the entrance',
+    'and adds 15 seconds to a clock that never stops.',
+  ];
+  lines.forEach((l, i) => text(l, vw / 2, H * 0.20 + 92 + i * 26, 17.5, '#dcebe0', 'center', 400));
+  buttons = [];
+  DEPTHS.forEach((d, i) => {
+    drawButton(vw / 2 - 270 + i * 186, H * 0.62, 168, 74,
+      ['DEPTH I', 'DEPTH II', 'DEPTH III'][i],
+      d.shards + ' shards · ' + d.wisps + ' wisps', d.accent,
+      () => { ensureAudio(); sfx.click(); startDepth(i, false); });
+  });
+  text('WASD / arrows or click to walk · Shift to sprint · P pause', vw / 2, H * 0.62 + 112, 15, '#9db8ad', 'center', 400);
+  text('Your map fills in as you explore. The gate glows once it opens.', vw / 2, H * 0.62 + 138, 15, '#9db8ad', 'center', 400);
+}
+
+function drawWin() {
+  drawMaze(); drawPanel();
+  const vw = W - PANEL, d = DEPTHS[depthIdx];
+  ctx.fillStyle = 'rgba(4,10,14,0.66)'; ctx.fillRect(0, 0, vw, H);
+  const last = depthIdx >= DEPTHS.length - 1;
+  text(last ? 'YOU ESCAPED THE DEEP' : 'THROUGH THE GATE', vw / 2, H * 0.24, 44, '#f7ead0', 'center', 700);
+  text(d.name, vw / 2, H * 0.24 + 42, 19, d.accent, 'center', 600);
+  const rows = [
+    ['Time (with penalties)', fmtTime(runTime + penalty)],
+    ['Steps taken', String(steps) + '  ·  par route ' + maze.par],
+    ['Map explored', Math.round(explored.size / (maze.tw * maze.th) * 100) + '%'],
+    ['Wisp catches', String(catches)],
+    ['Depths cleared', finishedDepths + ' of 3'],
+  ];
+  if (finishedDepths > 1 || last) rows.push(['Whole descent', fmtTime(totalTime) + ' · ' + totalSteps + ' steps']);
+  rows.forEach((r, i) => {
+    const y = H * 0.40 + i * 38;
+    text(r[0], vw / 2 - 24, y, 17, '#a9c4b4', 'right', 400);
+    text(r[1], vw / 2 + 24, y, 19, '#fdf3d8', 'left', 700);
+  });
+  buttons = [];
+  if (!last) drawButton(vw / 2 - 250, H * 0.78, 230, 58, 'DESCEND DEEPER', DEPTHS[depthIdx + 1].name.split('·')[1].trim(), DEPTHS[depthIdx + 1].accent,
+    () => { ensureAudio(); sfx.click(); startDepth(depthIdx + 1, true); });
+  drawButton(vw / 2 + (last ? -115 : 20), H * 0.78, 230, 58, last ? 'PLAY AGAIN' : 'REPLAY DEPTH', 'same maze, faster feet', d.accent,
+    () => { ensureAudio(); sfx.click(); startDepth(last ? 0 : depthIdx, last ? false : true); });
+}
+
+function drawPause() {
+  drawMaze(); drawPanel();
+  const vw = W - PANEL;
+  ctx.fillStyle = 'rgba(4,10,14,0.6)'; ctx.fillRect(0, 0, vw, H);
+  text('PAUSED', vw / 2, H * 0.42, 46, '#f7ead0', 'center', 700);
+  text('The clock is stopped. The wisps wait with you.', vw / 2, H * 0.42 + 44, 17, '#a9c4b4', 'center', 400);
+  buttons = [];
+  drawButton(vw / 2 - 110, H * 0.56, 220, 54, 'RESUME', 'P or Esc', DEPTHS[depthIdx].accent, () => { mode = 'play'; });
+}
+
+function draw() {
+  buttons = buttons.filter(() => false);
+  if (mode === 'title') drawTitle();
+  else if (mode === 'win') drawWin();
+  else if (mode === 'pause') drawPause();
+  else { drawMaze(); drawPanel(); drawBanner(); }
+}
+
+// ---------- input ----------
+const KEYMAP = {
+  ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
+  ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
+  ShiftLeft: 'sprint', ShiftRight: 'sprint',
+};
+window.addEventListener('keydown', (e) => {
+  ensureAudio();
+  if (KEYMAP[e.code]) { keys.add(KEYMAP[e.code]); e.preventDefault(); }
+  if (e.code === 'KeyM') { muted = !muted; say(muted ? 'Sound off.' : 'Sound on.'); }
+  if (e.code === 'KeyP' || e.code === 'Escape') {
+    if (mode === 'play') mode = 'pause'; else if (mode === 'pause') mode = 'play';
+  }
+  if (e.code === 'KeyR' && (mode === 'play' || mode === 'pause')) startDepth(depthIdx, true);
+  if (mode === 'title' && ['Digit1', 'Digit2', 'Digit3'].includes(e.code)) startDepth(+e.code.slice(-1) - 1, false);
+  if (mode === 'win' && (e.code === 'Enter' || e.code === 'Space')) {
+    if (depthIdx < DEPTHS.length - 1) startDepth(depthIdx + 1, true); else startDepth(0, false);
+  }
+  if (mode === 'title' && (e.code === 'Enter' || e.code === 'Space')) startDepth(0, false);
+});
+window.addEventListener('keyup', (e) => { if (KEYMAP[e.code]) keys.delete(KEYMAP[e.code]); });
+
+canvas.addEventListener('pointerdown', (e) => {
+  ensureAudio();
+  const mx = e.clientX, my = e.clientY;
+  for (const b of buttons) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) { b.action(); return; }
+  }
+  if (mode !== 'play') return;
+  const g = viewGeom(), t = g.tile;
+  const cx = Math.max(g.tilesX / 2 - 0.5, Math.min(maze.tw - g.tilesX / 2 + 0.5, cam.x));
+  const cy = Math.max(g.tilesY / 2 - 0.5, Math.min(maze.th - g.tilesY / 2 + 0.5, cam.y));
+  const tx = Math.floor(cx + (mx - g.vw / 2) / t), ty = Math.floor(cy + (my - g.vh / 2) / t);
+  if (tx >= 0 && ty >= 0 && tx < maze.tw && ty < maze.th && maze.tiles[ty * maze.tw + tx] === 0) {
+    path = findPath(Math.floor(player.x), Math.floor(player.y), tx, ty);
+    if (path.length) sfx.click();
+  }
+});
+
+// ---------- staged screenshot scenes (real game state, deterministic) ----------
+function stageShot(kind) {
+  if (kind === 'start') { startDepth(0, false); mode = 'title'; }
+  else if (kind === 'play') {
+    startDepth(0, false);
+    // walk the keeper part-way in: teleport along the true route, reveal as we go
+    const route = findPath(maze.start.x, maze.start.y, maze.shards[0].x, maze.shards[0].y);
+    const stop = route[Math.floor(route.length * 0.72)] || route[route.length - 1];
+    for (const p of route) { player.x = p.x; player.y = p.y; reveal(); if (p === stop) break; }
+    steps = Math.floor(route.length * 0.72) + 14; runTime = 47.35;
+    maze.shards[maze.shards.length - 1].taken = true;
+    cam.x = player.x; cam.y = player.y;
+    say('Moon shard 1 of ' + maze.shards.length + ' gathered.');
+  } else if (kind === 'deep') {
+    startDepth(2, false);
+    const route = findPath(maze.start.x, maze.start.y, maze.exit.x, maze.exit.y);
+    const stop = route[Math.floor(route.length * 0.55)] || route[route.length - 1];
+    for (const p of route) { player.x = p.x; player.y = p.y; reveal(); if (p === stop) break; }
+    steps = Math.floor(route.length * 0.55) + 31; runTime = 96.8;
+    maze.shards[0].taken = true; maze.shards[1].taken = true;
+    cam.x = player.x; cam.y = player.y;
+    say('Depth III · The Violet Deep — 2 of 6 shards. The wisps are close.');
+  } else if (kind === 'end') {
+    startDepth(0, false);
+    for (let y = 0; y < maze.th; y++) for (let x = 0; x < maze.tw; x++) explored.add(y * maze.tw + x);
+    maze.shards.forEach(s => { s.taken = true; });
+    player.x = maze.exit.x + 0.5; player.y = maze.exit.y + 0.5;
+    cam.x = player.x; cam.y = player.y;
+    runTime = 83.42; steps = maze.par + 26; catches = 1; penalty = 15;
+    finishDepth();
+  }
+  draw();
+  window.__shotReady = true;
+}
+
+// ---------- boot ----------
+startDepth(0, false);
+mode = 'title';
+statusEl.textContent = 'Lanterndeep — choose a depth to begin.';
+if (SHOT) stageShot(SHOT);
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!SHOT) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+window.__lanterndeep = { get mode() { return mode; }, startDepth, get player() { return player; }, get maze() { return maze; } };
+</script>
+</body>
+</html>
