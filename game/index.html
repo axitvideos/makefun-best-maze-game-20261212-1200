@@ -341,8 +341,16 @@ function update(dt) {
   cam.y += (player.y - cam.y) * Math.min(1, dt * 6);
 }
 
+let bestTime = null;
 function finishDepth() {
   totalTime += runTime + penalty; totalSteps += steps; finishedDepths++;
+  const finalTime = runTime + penalty;
+  try {
+    const key = 'lanterndeep-best-' + depthIdx + '-' + seed;
+    const prev = parseFloat(localStorage.getItem(key) || '');
+    bestTime = isNaN(prev) ? finalTime : Math.min(prev, finalTime);
+    localStorage.setItem(key, String(bestTime));
+  } catch (e) { bestTime = finalTime; }
   sfx.win(); mode = 'win';
   statusEl.textContent = 'Escaped ' + DEPTHS[depthIdx].name + ' in ' + fmtTime(runTime + penalty) + '.';
 }
@@ -442,6 +450,33 @@ function drawMaze() {
 
   for (const w of wisps) drawWisp(ox + w.x * t, oy + w.y * t, t, w);
   drawKeeper(ox + player.x * t, oy + player.y * t, t);
+
+  // Once the gate is open, a lantern-edge arrow leans toward the way out,
+  // so the final run is a chase rather than a memory test. Before that,
+  // a fainter arrow leans toward the nearest ungathered shard.
+  {
+    let tx, ty, col;
+    if (gateOpen()) { tx = maze.exit.x + 0.5; ty = maze.exit.y + 0.5; col = '#ffe9a8'; }
+    else {
+      let bd = 1e9;
+      for (const s of maze.shards) {
+        if (s.taken) continue;
+        const dd = Math.hypot(s.x + 0.5 - player.x, s.y + 0.5 - player.y);
+        if (dd < bd) { bd = dd; tx = s.x + 0.5; ty = s.y + 0.5; }
+      }
+      col = 'rgba(191,228,255,0.85)';
+    }
+    if (tx !== undefined) {
+      const ang = Math.atan2(ty - player.y, tx - player.x);
+      const axp = ox + player.x * t + Math.cos(ang) * t * 1.55;
+      const ayp = oy + player.y * t + Math.sin(ang) * t * 1.55 + Math.sin(frame / 14) * 2.5;
+      ctx.save(); ctx.translate(axp, ayp); ctx.rotate(ang);
+      ctx.fillStyle = col; ctx.beginPath();
+      ctx.moveTo(t * 0.22, 0); ctx.lineTo(-t * 0.14, -t * 0.15); ctx.lineTo(-t * 0.06, 0);
+      ctx.lineTo(-t * 0.14, t * 0.15); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
 
   // lantern light + vignette darkness
   const lx = ox + player.x * t, ly = oy + player.y * t;
@@ -677,6 +712,7 @@ function drawWin() {
     ['Steps taken', String(steps) + '  ·  par route ' + maze.par],
     ['Map explored', Math.round(explored.size / (maze.tw * maze.th) * 100) + '%'],
     ['Wisp catches', String(catches)],
+    ['Best on this maze', bestTime === null ? '—' : fmtTime(bestTime)],
     ['Depths cleared', finishedDepths + ' of 3'],
   ];
   if (finishedDepths > 1 || last) rows.push(['Whole descent', fmtTime(totalTime) + ' · ' + totalSteps + ' steps']);
